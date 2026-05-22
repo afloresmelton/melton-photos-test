@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>File System Access API Test</title>
+  <script src="https://cdn.jsdelivr.net/npm/piexifjs@1.0.6/piexif.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a2128;
+      --border: #2a3540;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2f81f7;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 16px;
+      max-width: 820px;
+      margin-inline: auto;
+    }
+    h1 { font-size: 1.4rem; margin-top: 0; }
+    h2 { font-size: 1.05rem; color: var(--accent); margin: 8px 0 12px; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }
+    p { color: var(--muted); margin: 4px 0 12px; font-size: 0.88rem; }
+    .button-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    button {
+      background: var(--accent);
+      color: white;
+      border: 0;
+      border-radius: 6px;
+      padding: 10px 14px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.ghost {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    button.danger { background: var(--err); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    pre, ul.listing {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 0.82rem;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+      max-height: 280px;
+      overflow-y: auto;
+      margin: 0;
+      font-family: 'Cascadia Code', 'Consolas', monospace;
+    }
+    ul.listing { list-style: none; padding-left: 12px; }
+    ul.listing li { padding: 2px 0; }
+    .status {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: var(--border);
+    }
+    .status.connected { background: var(--ok); color: white; }
+    .status.disconnected { background: var(--err); color: white; }
+    .small { font-size: 0.78rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>File System Access API Test</h1>
+  <p>Goal: prove the hub can read/write/move/delete files in your OneDrive-synced folder via
+  the browser's File System Access API. Required browser: <strong>Chrome or Edge</strong> on desktop.</p>
+
+  <section>
+    <h2>Connection</h2>
+    <div>Status: <span id="status" class="status disconnected">Not connected</span>
+      <span id="folderName" class="small"></span></div>
+    <div class="button-row" style="margin-top: 10px;">
+      <button id="connectBtn">Connect folder…</button>
+      <button id="refreshBtn" class="ghost" disabled>Refresh listing</button>
+      <button id="disconnectBtn" class="ghost" disabled>Disconnect</button>
+    </div>
+    <p class="small">Pick your OneDrive-synced folder (e.g. <code>JobsitePhotos-Inbox</code>).
+    The handle persists in IndexedDB — reload the page later and you only re-grant permission, not re-pick.</p>
+  </section>
+
+  <section>
+    <h2>Folder contents</h2>
+    <ul id="listing" class="listing"><em>Not connected yet.</em></ul>
+  </section>
+
+  <section>
+    <h2>Write tests</h2>
+    <div class="button-row">
+      <button id="createBtn" disabled>Create test .txt file</button>
+      <button id="moveBtn" disabled>Move test file → _fs_test_moved/</button>
+      <button id="cleanupBtn" class="danger" disabled>Clean up all test artifacts</button>
+    </div>
+    <p class="small">
+      "Create" writes a file named <code>fs-test-&lt;timestamp&gt;.txt</code> at the root.
+      "Move" tries the new <code>.move()</code> API first; falls back to copy+delete if unsupported.
+      "Clean up" removes all <code>fs-test-*.txt</code> files plus the <code>_fs_test_moved/</code> subfolder.
+    </p>
+  </section>
+
+  <section>
+    <h2>Read tests</h2>
+    <div class="button-row">
+      <button id="readFirstBtn" disabled>Read first file in folder</button>
+      <button id="scanJpegsBtn" disabled>Scan all JPEGs (read EXIF UserComment)</button>
+    </div>
+    <p class="small">If you've uploaded photos via the EXIF test, "Scan all JPEGs" should find and decode the embedded JSON metadata in each.</p>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <pre id="log"></pre>
+  </section>
+
+<script>
+'use strict';
+
+let rootHandle = null;
+
+// ── IndexedDB handle persistence ──────────────────────────────────────────
+
+const DB_NAME = 'fs-test-db';
+const STORE = 'handles';
+const HANDLE_KEY = 'root';
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveHandle(handle) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).put(handle, HANDLE_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadHandleFromDB() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readonly');
+    const req = tx.objectStore(STORE).get(HANDLE_KEY);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function clearHandle() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).delete(HANDLE_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function ensurePermission(handle, mode = 'readwrite') {
+  const status = await handle.queryPermission({ mode });
+  if (status === 'granted') return true;
+  const requested = await handle.requestPermission({ mode });
+  return requested === 'granted';
+}
+
+// ── UI helpers ────────────────────────────────────────────────────────────
+
+function log(msg) {
+  const el = document.getElementById('log');
+  const t = new Date().toTimeString().slice(0, 8);
+  el.textContent = `[${t}] ${msg}\n` + el.textContent;
+}
+
+function setConnected(handle) {
+  rootHandle = handle;
+  document.getElementById('status').textContent = 'Connected';
+  document.getElementById('status').className = 'status connected';
+  document.getElementById('folderName').textContent = ` — ${handle.name}`;
+  ['refreshBtn','disconnectBtn','createBtn','moveBtn','cleanupBtn','readFirstBtn','scanJpegsBtn']
+    .forEach(id => document.getElementById(id).disabled = false);
+}
+
+function setDisconnected() {
+  rootHandle = null;
+  document.getElementById('status').textContent = 'Not connected';
+  document.getElementById('status').className = 'status disconnected';
+  document.getElementById('folderName').textContent = '';
+  document.getElementById('listing').innerHTML = '<em>Not connected.</em>';
+  ['refreshBtn','disconnectBtn','createBtn','moveBtn','cleanupBtn','readFirstBtn','scanJpegsBtn']
+    .forEach(id => document.getElementById(id).disabled = true);
+}
+
+// ── Listing ──────────────────────────────────────────────────────────────
+
+async function refreshListing() {
+  if (!rootHandle) return;
+  const out = document.getElementById('listing');
+  out.innerHTML = '<em>Listing…</em>';
+  try {
+    const entries = [];
+    for await (const [name, entry] of rootHandle.entries()) {
+      let size = '';
+      if (entry.kind === 'file') {
+        try {
+          const f = await entry.getFile();
+          size = ` <span class="small">(${(f.size/1024).toFixed(1)} KB)</span>`;
+        } catch {}
+      }
+      entries.push({ name, kind: entry.kind, size });
+    }
+    entries.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    if (entries.length === 0) {
+      out.innerHTML = '<em>Folder is empty.</em>';
+    } else {
+      out.innerHTML = entries.map(e =>
+        `<li>${e.kind === 'directory' ? '📁' : '📄'} ${e.name}${e.size}</li>`
+      ).join('');
+    }
+    log(`Listed ${entries.length} entries`);
+  } catch (err) {
+    out.innerHTML = `<em style="color:var(--err)">List failed: ${err.message}</em>`;
+    log(`✗ List error: ${err.message}`);
+  }
+}
+
+// ── Actions ──────────────────────────────────────────────────────────────
+
+document.getElementById('connectBtn').addEventListener('click', async () => {
+  try {
+    const handle = await window.showDirectoryPicker({
+      mode: 'readwrite',
+      startIn: 'documents'
+    });
+    await saveHandle(handle);
+    setConnected(handle);
+    log(`✓ Connected: ${handle.name}`);
+    await refreshListing();
+  } catch (err) {
+    if (err.name === 'AbortError') log('Cancelled picker');
+    else log(`✗ Connect failed: ${err.message}`);
+  }
+});
+
+document.getElementById('refreshBtn').addEventListener('click', refreshListing);
+
+document.getElementById('disconnectBtn').addEventListener('click', async () => {
+  await clearHandle();
+  setDisconnected();
+  log('Disconnected. Saved handle cleared.');
+});
+
+document.getElementById('createBtn').addEventListener('click', async () => {
+  if (!rootHandle) return;
+  const filename = `fs-test-${Date.now()}.txt`;
+  try {
+    const fh = await rootHandle.getFileHandle(filename, { create: true });
+    const w = await fh.createWritable();
+    await w.write(`FS API write test\nTimestamp: ${new Date().toISOString()}\n`);
+    await w.close();
+    log(`✓ Created: ${filename}`);
+    await refreshListing();
+  } catch (err) {
+    log(`✗ Create failed: ${err.message}`);
+  }
+});
+
+document.getElementById('moveBtn').addEventListener('click', async () => {
+  if (!rootHandle) return;
+  let testHandle = null, testName = null;
+  for await (const [name, entry] of rootHandle.entries()) {
+    if (entry.kind === 'file' && name.startsWith('fs-test-')) {
+      testHandle = entry; testName = name; break;
+    }
+  }
+  if (!testHandle) { log('No fs-test- file found. Create one first.'); return; }
+
+  try {
+    const subDir = await rootHandle.getDirectoryHandle('_fs_test_moved', { create: true });
+
+    if (testHandle.move) {
+      try {
+        await testHandle.move(subDir, testName);
+        log(`✓ Moved via .move() — ${testName} → _fs_test_moved/`);
+        await refreshListing();
+        return;
+      } catch (err) {
+        log(`.move() failed: ${err.message}; trying copy+delete fallback`);
+      }
+    } else {
+      log('.move() API not available on this browser; using copy+delete fallback');
+    }
+
+    // Fallback: copy then delete
+    const file = await testHandle.getFile();
+    const newHandle = await subDir.getFileHandle(testName, { create: true });
+    const w = await newHandle.createWritable();
+    await w.write(file);
+    await w.close();
+    await rootHandle.removeEntry(testName);
+    log(`✓ Moved via copy+delete — ${testName} → _fs_test_moved/`);
+    await refreshListing();
+  } catch (err) {
+    log(`✗ Move failed: ${err.message}`);
+  }
+});
+
+document.getElementById('cleanupBtn').addEventListener('click', async () => {
+  if (!rootHandle) return;
+  let deleted = 0;
+  try {
+    // Delete fs-test-*.txt at root
+    const toDelete = [];
+    for await (const [name, entry] of rootHandle.entries()) {
+      if (entry.kind === 'file' && name.startsWith('fs-test-')) toDelete.push(name);
+    }
+    for (const name of toDelete) {
+      await rootHandle.removeEntry(name);
+      deleted++;
+    }
+    // Remove subfolder recursively
+    try {
+      await rootHandle.removeEntry('_fs_test_moved', { recursive: true });
+      log(`✓ Removed _fs_test_moved/ subfolder`);
+    } catch (err) {
+      if (!/not.*found/i.test(err.message)) log(`(Subfolder cleanup: ${err.message})`);
+    }
+    log(`✓ Cleanup complete — ${deleted} files removed`);
+    await refreshListing();
+  } catch (err) {
+    log(`✗ Cleanup failed: ${err.message}`);
+  }
+});
+
+document.getElementById('readFirstBtn').addEventListener('click', async () => {
+  if (!rootHandle) return;
+  try {
+    for await (const [name, entry] of rootHandle.entries()) {
+      if (entry.kind !== 'file') continue;
+      const file = await entry.getFile();
+      log(`✓ Read ${name} — ${(file.size/1024).toFixed(1)} KB, type=${file.type || '(none)'}`);
+
+      if (/\.(jpe?g)$/i.test(name)) {
+        try {
+          const dataUrl = await fileToDataUrl(file);
+          const exif = piexif.load(dataUrl);
+          const uc = exif.Exif?.[piexif.ExifIFD.UserComment];
+          if (uc) {
+            const decoded = uc.slice(8).replace(/\0/g, '');
+            log(`  EXIF UserComment: ${decoded.slice(0, 120)}${decoded.length > 120 ? '…' : ''}`);
+          } else {
+            log(`  (No UserComment field in EXIF)`);
+          }
+        } catch (err) {
+          log(`  EXIF read failed: ${err.message}`);
+        }
+      } else {
+        const text = await file.text();
+        log(`  Content: ${text.slice(0, 100).replace(/\n/g, ' ')}${text.length > 100 ? '…' : ''}`);
+      }
+      return;
+    }
+    log('No files in folder');
+  } catch (err) {
+    log(`✗ Read failed: ${err.message}`);
+  }
+});
+
+document.getElementById('scanJpegsBtn').addEventListener('click', async () => {
+  if (!rootHandle) return;
+  let scanned = 0, withMeta = 0, errors = 0;
+  try {
+    for await (const [name, entry] of rootHandle.entries()) {
+      if (entry.kind !== 'file' || !/\.(jpe?g)$/i.test(name)) continue;
+      scanned++;
+      try {
+        const file = await entry.getFile();
+        const dataUrl = await fileToDataUrl(file);
+        const exif = piexif.load(dataUrl);
+        const uc = exif.Exif?.[piexif.ExifIFD.UserComment];
+        if (uc) {
+          const decoded = uc.slice(8).replace(/\0/g, '');
+          try {
+            const parsed = JSON.parse(decoded);
+            const summary = parsed.fields
+              ? `job=${parsed.fields.job} room=${parsed.fields.room?.id} tag=${parsed.fields.tag}`
+              : `(${Object.keys(parsed).join(', ')})`;
+            log(`  ✓ ${name}: ${summary}`);
+            withMeta++;
+          } catch {
+            log(`  ⚠ ${name}: UserComment present but not JSON`);
+          }
+        } else {
+          log(`  - ${name}: no UserComment`);
+        }
+      } catch (err) {
+        log(`  ✗ ${name}: ${err.message}`);
+        errors++;
+      }
+    }
+    log(`Scan complete — ${scanned} JPEG(s), ${withMeta} with metadata JSON, ${errors} errors`);
+  } catch (err) {
+    log(`✗ Scan failed: ${err.message}`);
+  }
+});
+
+// ── Helper ───────────────────────────────────────────────────────────────
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+// ── Boot ─────────────────────────────────────────────────────────────────
+
+(async function init() {
+  log(`UA: ${navigator.userAgent.slice(0, 70)}…`);
+  log(`showDirectoryPicker: ${typeof window.showDirectoryPicker === 'function' ? 'present' : 'MISSING'}`);
+  log(`piexif loaded: ${typeof piexif === 'object'}`);
+
+  if (typeof window.showDirectoryPicker !== 'function') {
+    document.getElementById('connectBtn').disabled = true;
+    log('✗ File System Access API not supported. Use Chrome or Edge.');
+    return;
+  }
+
+  const saved = await loadHandleFromDB();
+  if (saved) {
+    try {
+      const ok = await ensurePermission(saved);
+      if (ok) {
+        setConnected(saved);
+        log(`✓ Restored saved handle: ${saved.name}`);
+        await refreshListing();
+      } else {
+        log(`Saved handle found (${saved.name}) but permission denied. Click "Connect folder" to re-grant.`);
+      }
+    } catch (err) {
+      log(`Restore failed: ${err.message}`);
+    }
+  } else {
+    log('No saved folder. Click "Connect folder" to begin.');
+  }
+})();
+</script>
+</body>
+</html>
