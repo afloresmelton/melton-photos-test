@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>EXIF Round-Trip Test</title>
+  <script src="https://cdn.jsdelivr.net/npm/piexifjs@1.0.6/piexif.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a2128;
+      --border: #2a3540;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2f81f7;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 16px;
+      max-width: 700px;
+      margin-inline: auto;
+    }
+    h1 { font-size: 1.4rem; margin-top: 0; }
+    h2 { font-size: 1.1rem; color: var(--accent); margin-bottom: 8px; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    p { color: var(--muted); margin: 4px 0 12px; font-size: 0.9rem; }
+    input[type="file"] {
+      display: block;
+      width: 100%;
+      padding: 14px;
+      background: #0d1117;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      color: var(--text);
+      margin-bottom: 12px;
+    }
+    button {
+      background: var(--accent);
+      color: white;
+      border: 0;
+      border-radius: 6px;
+      padding: 14px 18px;
+      font-size: 1rem;
+      font-weight: 600;
+      width: 100%;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    pre {
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-size: 0.8rem;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+      max-height: 280px;
+    }
+    .preview img {
+      max-width: 100%;
+      max-height: 220px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+    }
+    .status { font-weight: 600; }
+    .status.ok { color: var(--ok); }
+    .status.warn { color: var(--warn); }
+    .status.err { color: var(--err); }
+    hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+    .small { font-size: 0.8rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>EXIF Round-Trip Test</h1>
+  <p>Goal: confirm a JSON blob in the JPEG's EXIF <code>UserComment</code> field survives the chain
+  <strong>phone capture → share-sheet → iOS Shortcut → OneDrive → PC</strong>.</p>
+
+  <section>
+    <h2>1. Capture & embed (on phone)</h2>
+    <p>Tap to take a photo. Page will embed test JSON into EXIF, then offer to share.</p>
+    <input type="file" id="captureFile" accept="image/*" capture="environment">
+    <div class="preview" id="preview"></div>
+    <pre id="embeddedJson" hidden></pre>
+    <button id="shareBtn" disabled>Share photo</button>
+  </section>
+
+  <section>
+    <h2>2. Verify (on PC, after upload)</h2>
+    <p>Download the uploaded photo from OneDrive (or open it from the synced folder). Drop it here to
+    read the EXIF <code>UserComment</code> back.</p>
+    <input type="file" id="verifyFile" accept="image/jpeg">
+    <pre id="verifyOutput">No file loaded yet.</pre>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <pre id="log"></pre>
+  </section>
+
+<script>
+'use strict';
+
+const TEST_JSON = JSON.stringify({
+  test_marker: 'EXIF-ROUNDTRIP-TEST',
+  generated_at: new Date().toISOString(),
+  nonce: Math.random().toString(36).slice(2, 10),
+  fields: {
+    job: '964',
+    room: { id: '104', name: 'Test Room', floor: '2' },
+    tag: 'rough-in',
+    caption: 'Round-trip test. If this JSON survives, EXIF works.',
+    photographer: 'alex',
+    gps: { lat: 29.76, lon: -95.37, acc_m: 35 }
+  }
+});
+
+let processedFile = null;
+
+// ── UI bindings ───────────────────────────────────────────────────────────
+
+document.getElementById('captureFile').addEventListener('change', onCapture);
+document.getElementById('shareBtn').addEventListener('click', onShare);
+document.getElementById('verifyFile').addEventListener('change', onVerify);
+
+// ── Capture flow ──────────────────────────────────────────────────────────
+
+async function onCapture(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  log(`Captured: ${file.name} — ${(file.size/1024).toFixed(1)} KB — type=${file.type}`);
+
+  try {
+    // 1. Force JPEG (handles HEIC and any other formats; also drops source EXIF)
+    const jpegFile = await ensureJpeg(file);
+    if (jpegFile !== file) {
+      log(`Re-encoded ${file.type} → image/jpeg (${(jpegFile.size/1024).toFixed(1)} KB)`);
+    }
+
+    // 2. Read as data URL
+    const dataUrl = await fileToDataUrl(jpegFile);
+
+    // 3. Build EXIF object with our UserComment
+    let exifObj;
+    try {
+      exifObj = piexif.load(dataUrl);
+    } catch {
+      exifObj = { '0th': {}, 'Exif': {}, 'GPS': {}, 'Interop': {}, '1st': {}, 'thumbnail': null };
+    }
+    exifObj.Exif = exifObj.Exif || {};
+
+    // EXIF UserComment requires 8-byte character-code prefix.
+    // "ASCII\0\0\0" = 0x41 0x53 0x43 0x49 0x49 0x00 0x00 0x00
+    const ASCII_PREFIX = '\x41\x53\x43\x49\x49\x00\x00\x00';
+    exifObj.Exif[piexif.ExifIFD.UserComment] = ASCII_PREFIX + TEST_JSON;
+
+    // 4. Insert EXIF into JPEG
+    const exifBytes = piexif.dump(exifObj);
+    const newDataUrl = piexif.insert(exifBytes, dataUrl);
+
+    // 5. Local sanity check
+    const reread = piexif.load(newDataUrl);
+    const uc = reread.Exif[piexif.ExifIFD.UserComment] || '';
+    const back = uc.slice(8); // strip prefix
+    if (back === TEST_JSON) {
+      log('✓ Local round-trip OK — UserComment matches before share');
+    } else {
+      log(`✗ Local round-trip MISMATCH: got "${back.slice(0,60)}…"`);
+    }
+
+    // 6. Convert to File for share
+    processedFile = dataUrlToFile(newDataUrl, buildFilename());
+
+    // 7. Show preview + enable share
+    const url = URL.createObjectURL(processedFile);
+    document.getElementById('preview').innerHTML = `<img src="${url}" alt="preview">`;
+    const j = document.getElementById('embeddedJson');
+    j.hidden = false;
+    j.textContent = TEST_JSON;
+    document.getElementById('shareBtn').disabled = false;
+    log(`Ready to share: ${processedFile.name} (${(processedFile.size/1024).toFixed(1)} KB)`);
+  } catch (err) {
+    log(`✗ Capture error: ${err.message}`);
+    console.error(err);
+  }
+}
+
+// ── Share flow ────────────────────────────────────────────────────────────
+
+async function onShare() {
+  if (!processedFile) return;
+  if (!navigator.canShare || !navigator.canShare({ files: [processedFile] })) {
+    log('✗ navigator.share with files NOT supported on this browser');
+    return;
+  }
+  try {
+    await navigator.share({ files: [processedFile], title: 'EXIF Test' });
+    log('✓ Share dialog completed');
+  } catch (err) {
+    if (err.name === 'AbortError') log('Share canceled by user');
+    else log(`✗ Share failed: ${err.message}`);
+  }
+}
+
+// ── Verify flow ───────────────────────────────────────────────────────────
+
+async function onVerify(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  log(`Verifying: ${file.name} (${(file.size/1024).toFixed(1)} KB, ${file.type})`);
+
+  const out = document.getElementById('verifyOutput');
+  try {
+    const dataUrl = await fileToDataUrl(file);
+    const exifObj = piexif.load(dataUrl);
+    const uc = exifObj.Exif?.[piexif.ExifIFD.UserComment];
+
+    if (!uc) {
+      out.innerHTML = '<span class="status err">❌ NO UserComment field found in this file</span>\n\n' +
+        'EXIF Exif IFD keys present: ' + Object.keys(exifObj.Exif || {}).join(', ');
+      log('✗ Verify: no UserComment in file');
+      return;
+    }
+
+    // Strip 8-byte character code prefix
+    const decoded = uc.slice(8);
+    let parsed = null;
+    try { parsed = JSON.parse(decoded); } catch {}
+
+    if (parsed) {
+      out.innerHTML = '<span class="status ok">✅ UserComment found AND parsed as JSON</span>\n\n' +
+        JSON.stringify(parsed, null, 2);
+      log(`✓ Verify PASS — test_marker="${parsed.test_marker}", nonce="${parsed.nonce}"`);
+    } else {
+      out.innerHTML = '<span class="status warn">⚠️ UserComment found but not valid JSON</span>\n\n' +
+        'Raw content (post-prefix):\n' + decoded;
+      log('⚠️ Verify PARTIAL — UserComment present but not JSON');
+    }
+  } catch (err) {
+    out.innerHTML = `<span class="status err">✗ Error reading EXIF: ${err.message}</span>`;
+    log(`✗ Verify error: ${err.message}`);
+  }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+function dataUrlToFile(dataUrl, filename) {
+  const [meta, b64] = dataUrl.split(',');
+  const mime = meta.match(/:(.*?);/)[1];
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new File([bytes], filename, { type: mime });
+}
+
+async function ensureJpeg(file) {
+  if (file.type === 'image/jpeg') return file;
+  // Re-encode via canvas (drops source EXIF, which is fine — we add ours after)
+  const img = await new Promise((resolve, reject) => {
+    const i = new Image();
+    i.onload = () => resolve(i);
+    i.onerror = reject;
+    i.src = URL.createObjectURL(file);
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  canvas.getContext('2d').drawImage(img, 0, 0);
+  const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.92));
+  return new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' });
+}
+
+function buildFilename() {
+  const d = new Date();
+  const hhmmss = d.toTimeString().slice(0,8).replace(/:/g, '');
+  const nonce = Math.random().toString(36).slice(2, 5);
+  return `J964__${hhmmss}__${nonce}.jpg`;
+}
+
+function log(msg) {
+  const el = document.getElementById('log');
+  const t = new Date().toTimeString().slice(0,8);
+  el.textContent = `[${t}] ${msg}\n` + el.textContent;
+}
+
+// ── Boot diagnostics ──────────────────────────────────────────────────────
+
+log(`UA: ${navigator.userAgent.slice(0, 70)}…`);
+log(`navigator.share: ${typeof navigator.share === 'function' ? 'present' : 'MISSING'}`);
+log(`navigator.canShare: ${typeof navigator.canShare === 'function' ? 'present' : 'MISSING'}`);
+log(`piexif loaded: ${typeof piexif === 'object'}`);
+</script>
+</body>
+</html>
